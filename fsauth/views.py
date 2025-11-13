@@ -8,36 +8,19 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework_simplejwt.tokens import RefreshToken
 from .models import Profile, Universidad
-import whois
-import re
-import pyotp
-import base64
-import qrcode
+import re, whois, requests, threading, pyotp, base64, qrcode
 from io import BytesIO
-import requests
-import threading
-
-from django.contrib.auth.models import User
-from django.contrib.auth.hashers import make_password
-from rest_framework.response import Response
-from rest_framework.decorators import api_view
-from rest_framework import status
-import re, whois
-from .models import Universidad, Profile
-
-
-import re
-import requests
-import whois
-from .models import Universidad
 from urllib.parse import urlparse
-import threading
+from datetime import datetime, date
 
 
+# ======================================================
+# 🔍 FUNCIÓN: Detección automática de universidad
+# ======================================================
 def get_universidad_from_email(email: str) -> Universidad:
     """
     Detecta o crea una Universidad real a partir del dominio del correo.
-    Usa WHOIS y el título/meta del sitio web real.
+    Usa WHOIS y metaetiquetas del sitio web real.
     Si no se encuentra nada, guarda el dominio como nombre.
     """
     dominio = email.split('@')[-1].lower().strip()
@@ -55,13 +38,13 @@ def get_universidad_from_email(email: str) -> Universidad:
     try:
         info = whois.whois(dominio)
         org = str(info.get("org") or info.get("name") or "").strip()
-        if any(palabra in org.lower() for palabra in ["universidad", "instituto", "corporación", "politécnico","servicio"]):
+        if any(p in org.lower() for p in ["universidad", "instituto", "corporación", "politécnico", "college", "servicio"]):
             nombre = org.title()
             fuente = "whois"
     except Exception:
         pass
 
-    # 3️⃣ Leer el sitio web directamente
+    # 3️⃣ Lectura del sitio web
     if not nombre:
         posibles_urls = [
             f"https://{dominio}",
@@ -75,25 +58,25 @@ def get_universidad_from_email(email: str) -> Universidad:
                 if resp.status_code == 200:
                     html = resp.text
 
-                    # 🔹 Intentar obtener <meta property="og:site_name">
-                    match_meta = re.search(r'<meta[^>]+property=["\']og:site_name["\'][^>]+content=["\']([^"\']+)["\']', html, re.IGNORECASE)
-                    if match_meta:
-                        nombre = match_meta.group(1).strip()
+                    # Buscar meta og:site_name
+                    meta = re.search(r'<meta[^>]+property=["\']og:site_name["\'][^>]+content=["\']([^"\']+)["\']', html, re.IGNORECASE)
+                    if meta:
+                        nombre = meta.group(1).strip()
                         fuente = "sitio_web"
                         break
 
-                    # 🔹 O leer el <title>
-                    match_title = re.search(r'<title[^>]*>(.*?)</title>', html, re.IGNORECASE | re.DOTALL)
-                    if match_title:
-                        title = match_title.group(1).strip()
-                        if any(p in title.lower() for p in ["universidad", "instituto", "corporación", "politécnico", "college"]):
-                            nombre = re.sub(r'\s*\|\s*.*', '', title).title()
+                    # Buscar <title>
+                    title = re.search(r'<title[^>]*>(.*?)</title>', html, re.IGNORECASE | re.DOTALL)
+                    if title:
+                        t = title.group(1).strip()
+                        if any(p in t.lower() for p in ["universidad", "instituto", "corporación", "politécnico", "college"]):
+                            nombre = re.sub(r'\s*\|\s*.*', '', t).title()
                             fuente = "sitio_web"
                             break
             except Exception:
                 continue
 
-    # 4️⃣ Si no se encontró nada verificable
+    # 4️⃣ Si no se encontró nada
     if not nombre:
         nombre = dominio
         fuente = "desconocido"
@@ -103,7 +86,7 @@ def get_universidad_from_email(email: str) -> Universidad:
         defaults={"nombre": nombre, "fuente": fuente}
     )
 
-    # En caso de que existiera pero sin nombre
+    # Actualizar si existía sin nombre
     if not universidad.nombre:
         universidad.nombre = nombre
         universidad.fuente = fuente
@@ -111,25 +94,30 @@ def get_universidad_from_email(email: str) -> Universidad:
 
     return universidad
 
-################ arreglar lo de universidades jeje """""##############################"
+
+# ======================================================
+# 🧠 Detección de universidad en segundo plano
+# ======================================================
 def detectar_universidad_en_segundo_plano(user_id, email):
-    from .models import Profile, Universidad
-    from django.contrib.auth.models import User
-    user = User.objects.filter(id=user_id).first()
-    if not user:
-        return
     try:
+        user = User.objects.filter(id=user_id).first()
+        if not user:
+            return
         universidad = get_universidad_from_email(email)
         profile = user.profile
         profile.universidad = universidad
         profile.save()
     except Exception as e:
-        print("Error detectando universidad:", e)
+        print("⚠️ Error detectando universidad:", e)
 
+
+# ======================================================
+# 🧾 Registro de usuario
+# ======================================================
 @api_view(['POST'])
 def register_user(request):
     """
-    Crea un nuevo usuario y su perfil asociado automáticamente detectando la universidad.
+    Crea un nuevo usuario y su perfil asociado, detectando automáticamente la universidad.
     """
     try:
         username = request.data.get('username')
@@ -139,7 +127,7 @@ def register_user(request):
         password = request.data.get('password')
         fecha_nacimiento = request.data.get('fecha_nacimiento')
 
-        # 🚨 Validaciones básicas
+        # 🚨 Validaciones
         if not all([username, first_name, last_name, email, password, fecha_nacimiento]):
             return Response({'error': 'Todos los campos son requeridos'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -149,6 +137,15 @@ def register_user(request):
         if User.objects.filter(email=email).exists():
             return Response({'error': 'Ya existe una cuenta con ese correo'}, status=status.HTTP_400_BAD_REQUEST)
 
+        # 🗓️ Validar edad mínima (13 años)
+        try:
+            nacimiento = datetime.strptime(fecha_nacimiento, "%Y-%m-%d").date()
+            edad = (date.today() - nacimiento).days // 365
+            if edad < 13:
+                return Response({'error': 'Debes tener al menos 13 años para registrarte'}, status=status.HTTP_400_BAD_REQUEST)
+        except ValueError:
+            return Response({'error': 'Formato de fecha inválido (usa YYYY-MM-DD)'}, status=status.HTTP_400_BAD_REQUEST)
+
         # 👤 Crear usuario base
         user = User.objects.create(
             username=username,
@@ -157,7 +154,6 @@ def register_user(request):
             email=email,
             password=make_password(password)
         )
-        threading.Thread(target=detectar_universidad_en_segundo_plano, args=(user.id, email)).start()
 
         # 🧩 Crear perfil asociado
         profile = Profile.objects.create(
@@ -165,7 +161,9 @@ def register_user(request):
             fecha_nacimiento=fecha_nacimiento,
         )
 
-        # ✅ Respuesta serializable (sin enviar el objeto completo)
+        # 🧵 Iniciar detección en segundo plano
+        threading.Thread(target=detectar_universidad_en_segundo_plano, args=(user.id, email)).start()
+
         return Response({
             'message': 'Usuario creado con éxito 🥳',
             'user': {
@@ -178,25 +176,23 @@ def register_user(request):
                 'fecha_nacimiento': str(profile.fecha_nacimiento),
                 'rol': profile.rol,
                 'plan': profile.plan,
-            },
-            'universidad_detectada': {
-                'nombre': universidad.nombre if universidad else None,
-                'dominio': universidad.dominio if universidad else None,
-                'fuente': universidad.fuente if universidad else None,
             }
         }, status=status.HTTP_201_CREATED)
 
     except Exception as e:
+        print("❌ Error en register_user:", e)
         return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+# ======================================================
+# 🔐 Login con JWT
+# ======================================================
 @api_view(['POST'])
 def login_user(request):
     username = request.data.get('username')
     password = request.data.get('password')
 
     user = authenticate(username=username, password=password)
-
     if user is None:
         return Response({'error': 'Credenciales inválidas'}, status=401)
 
@@ -211,12 +207,15 @@ def login_user(request):
         'plan': user.profile.plan
     })
 
+
+# ======================================================
+# 👤 Obtener perfil
+# ======================================================
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def get_profile(request):
     user = request.user
     profile = user.profile
-
     return Response({
         "username": user.username,
         "nombre": f"{user.first_name} {user.last_name}",
@@ -229,6 +228,10 @@ def get_profile(request):
         "foto_perfil": profile.foto_perfil.url if profile.foto_perfil else None
     })
 
+
+# ======================================================
+# 🛠️ Actualizar perfil
+# ======================================================
 @api_view(['PUT'])
 @permission_classes([IsAuthenticated])
 def update_profile(request):
@@ -243,20 +246,30 @@ def update_profile(request):
     profile.carrera = request.data.get('carrera', profile.carrera)
     profile.semestre = request.data.get('semestre', profile.semestre)
     profile.descripcion = request.data.get('descripcion', profile.descripcion)
-    profile.foto_perfil = request.FILES.get('foto_perfil', profile.foto_perfil)
+    if 'foto_perfil' in request.FILES:
+        profile.foto_perfil = request.FILES['foto_perfil']
     profile.save()
 
     return Response({'message': 'Perfil actualizado con éxito 😎'})
 
 
+# ======================================================
+# 🔑 Habilitar 2FA
+# ======================================================
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def enable_2fa(request):
     profile = request.user.profile
+
+    # Generar secreto si no existe
+    if not profile.otp_secret:
+        profile.otp_secret = pyotp.random_base32()
+        profile.save()
+
     totp = pyotp.TOTP(profile.otp_secret)
     uri = totp.provisioning_uri(name=profile.user.username, issuer_name="LeMarTek Cloud")
 
-    # generar QR base64
+    # Generar QR en base64
     qr = qrcode.make(uri)
     buffer = BytesIO()
     qr.save(buffer, format="PNG")
@@ -265,4 +278,7 @@ def enable_2fa(request):
     profile.is_2fa_enabled = True
     profile.save()
 
-    return Response({"qr_code_base64": qr_b64, "otp_uri": uri})
+    return Response({
+        "qr_code_base64": qr_b64,
+        "otp_uri": uri
+    })
